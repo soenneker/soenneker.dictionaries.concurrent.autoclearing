@@ -42,7 +42,12 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         _timer = new Timer(_sTimerCb, this, clearInterval, clearInterval);
     }
 
-    private void MarkDirty() => _dirty.TrySetTrue();
+    private void MarkDirty()
+    {
+        // Hot reads through GetOrAdd should not contend on a shared cache line.
+        if (!_dirty.Value)
+            _dirty.TrySetTrue();
+    }
 
     private void Tick()
     {
@@ -238,16 +243,8 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         if (!_disposed.TrySetTrue())
             return;
 
-        try
-        {
-            _timer.Change(Timeout.Infinite, Timeout.Infinite);
-        }
-        catch
-        {
-        }
-
         _timer.Dispose();
-        Interlocked.Exchange(ref _dict, CreateDictionary()).Clear();
+        Interlocked.Exchange(ref _dict, new ConcurrentDictionary<TKey, TValue>(1, 1, _comparer)).Clear();
     }
 
     public async ValueTask DisposeAsync()
@@ -255,16 +252,8 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         if (!_disposed.TrySetTrue())
             return;
 
-        try
-        {
-            _timer.Change(Timeout.Infinite, Timeout.Infinite);
-        }
-        catch
-        {
-        }
-
         await _timer.DisposeAsync()
                     .NoSync();
-        Interlocked.Exchange(ref _dict, CreateDictionary()).Clear();
+        Interlocked.Exchange(ref _dict, new ConcurrentDictionary<TKey, TValue>(1, 1, _comparer)).Clear();
     }
 }
