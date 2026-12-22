@@ -5,6 +5,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -14,7 +15,7 @@ namespace Soenneker.Dictionaries.Concurrent.AutoClearing;
 public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoClearingConcurrentDictionary<TKey, TValue> where TKey : notnull
 {
     private const int _defaultCapacity = 31;
-    private ConcurrentDictionary<TKey, TValue> _dict;
+    private ConcurrentDictionary<TKey, TValue>? _dict;
 
     private readonly Timer _timer;
     private readonly IEqualityComparer<TKey>? _comparer;
@@ -38,7 +39,6 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         _capacity = capacity > 0 ? capacity : _defaultCapacity;
         _comparer = comparer;
 
-        _dict = CreateDictionary();
         _timer = new Timer(_sTimerCb, this, clearInterval, clearInterval);
     }
 
@@ -62,7 +62,7 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
             if (!_dirty.TrySetFalse())
                 return;
 
-            Interlocked.Exchange(ref _dict, CreateDictionary());
+            Volatile.Write(ref _dict, null);
         }
         finally
         {
@@ -83,7 +83,7 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         try
         {
             _dirty.TrySetFalse();
-            Interlocked.Exchange(ref _dict, CreateDictionary());
+            Volatile.Write(ref _dict, null);
         }
         finally
         {
@@ -96,7 +96,7 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         while (true)
         {
             ThrowIfDisposed();
-            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
+            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict) ?? InitializeDictionary();
             bool added = dict.TryAdd(key, value);
 
             if (!ReferenceEquals(dict, Volatile.Read(ref _dict)))
@@ -114,7 +114,7 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         while (true)
         {
             ThrowIfDisposed();
-            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
+            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict) ?? InitializeDictionary();
             TValue value = dict.GetOrAdd(key, valueFactory);
 
             if (!ReferenceEquals(dict, Volatile.Read(ref _dict)))
@@ -130,7 +130,7 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         while (true)
         {
             ThrowIfDisposed();
-            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
+            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict) ?? InitializeDictionary();
             TValue result = dict.GetOrAdd(key, value);
 
             if (!ReferenceEquals(dict, Volatile.Read(ref _dict)))
@@ -146,7 +146,7 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         while (true)
         {
             ThrowIfDisposed();
-            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
+            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict) ?? InitializeDictionary();
             TValue value = dict.AddOrUpdate(key, addFactory, updateFactory);
 
             if (!ReferenceEquals(dict, Volatile.Read(ref _dict)))
@@ -157,12 +157,20 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGetValue(TKey key, [MaybeNullWhen(false)] out TValue value)
     {
         while (true)
         {
             ThrowIfDisposed();
-            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
+            ConcurrentDictionary<TKey, TValue>? dict = Volatile.Read(ref _dict);
+            if (dict is null)
+            {
+                ArgumentNullException.ThrowIfNull(key);
+                value = default;
+                return false;
+            }
+
             bool found = dict.TryGetValue(key, out value);
 
             if (ReferenceEquals(dict, Volatile.Read(ref _dict)))
@@ -175,7 +183,14 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         while (true)
         {
             ThrowIfDisposed();
-            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
+            ConcurrentDictionary<TKey, TValue>? dict = Volatile.Read(ref _dict);
+            if (dict is null)
+            {
+                ArgumentNullException.ThrowIfNull(key);
+                value = default;
+                return false;
+            }
+
             bool removed = dict.TryRemove(key, out value);
 
             if (!ReferenceEquals(dict, Volatile.Read(ref _dict)))
@@ -188,26 +203,14 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         }
     }
 
-    public bool ContainsKey(TKey key)
-    {
-        while (true)
-        {
-            ThrowIfDisposed();
-            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
-            bool found = dict.ContainsKey(key);
-
-            if (ReferenceEquals(dict, Volatile.Read(ref _dict)))
-                return found;
-        }
-    }
+    public bool ContainsKey(TKey key) => TryGetValue(key, out _);
 
     public int Count
     {
         get
         {
             ThrowIfDisposed();
-            ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
-            return dict.Count;
+            return Volatile.Read(ref _dict)?.Count ?? 0;
         }
     }
 
@@ -216,18 +219,55 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
         get
         {
             ThrowIfDisposed();
-            return Volatile.Read(ref _dict);
+            // Items is a live view of this generation, even when initially empty.
+            return Volatile.Read(ref _dict) ?? InitializeDictionary();
         }
     }
 
     public KeyValuePair<TKey, TValue>[] ToArray()
     {
         ThrowIfDisposed();
-        ConcurrentDictionary<TKey, TValue> dict = Volatile.Read(ref _dict);
-        return dict.ToArray();
+        return Volatile.Read(ref _dict)?.ToArray() ?? Array.Empty<KeyValuePair<TKey, TValue>>();
     }
 
-    private ConcurrentDictionary<TKey, TValue> CreateDictionary() => new(_concurrencyLevel, _capacity, _comparer);
+    // Share the clear gate so concurrent first writers only allocate one table.
+    private ConcurrentDictionary<TKey, TValue> InitializeDictionary()
+    {
+        var spin = new SpinWait();
+        while (!_ticking.TrySetTrue())
+        {
+            if (Volatile.Read(ref _dict) is { } existing)
+                return existing;
+
+            spin.SpinOnce();
+        }
+
+        try
+        {
+            ThrowIfDisposed();
+            if (_dict is not null)
+                return _dict;
+
+            var dict = new ConcurrentDictionary<TKey, TValue>(_concurrencyLevel, _capacity, _comparer);
+            Volatile.Write(ref _dict, dict);
+            return dict;
+        }
+        finally
+        {
+            _ticking.TrySetFalse();
+        }
+    }
+
+    private void ReleaseDictionary()
+    {
+        var spin = new SpinWait();
+        while (!_ticking.TrySetTrue())
+            spin.SpinOnce();
+
+        ConcurrentDictionary<TKey, TValue>? dict = Interlocked.Exchange(ref _dict, null);
+        _ticking.TrySetFalse();
+        dict?.Clear();
+    }
 
     private void ThrowIfDisposed()
     {
@@ -244,7 +284,7 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
             return;
 
         _timer.Dispose();
-        Interlocked.Exchange(ref _dict, new ConcurrentDictionary<TKey, TValue>(1, 1, _comparer)).Clear();
+        ReleaseDictionary();
     }
 
     public async ValueTask DisposeAsync()
@@ -254,6 +294,6 @@ public sealed class AutoClearingConcurrentDictionary<TKey, TValue> : IAutoCleari
 
         await _timer.DisposeAsync()
                     .NoSync();
-        Interlocked.Exchange(ref _dict, new ConcurrentDictionary<TKey, TValue>(1, 1, _comparer)).Clear();
+        ReleaseDictionary();
     }
 }
